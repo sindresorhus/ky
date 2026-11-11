@@ -1,4 +1,4 @@
-import {isError} from '../utils/is.js';
+import {isError, isObject} from '../utils/is.js';
 
 /**
 Wrapper for non-Error values that were thrown.
@@ -23,7 +23,7 @@ export class NonError extends Error {
 		try {
 			if (typeof value === 'string') {
 				message = value;
-			} else if (value && typeof value === 'object' && 'message' in value && typeof value.message === 'string') {
+			} else if (isObject(value) && 'message' in value && typeof value.message === 'string') {
 				message = value.message;
 			}
 		} catch {

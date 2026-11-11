@@ -1,7 +1,110 @@
+import {setTimeout as delay} from 'node:timers/promises';
 import test, {type ExecutionContext} from 'ava';
 import ky, {HTTPError, type Options} from '../source/index.js';
 
 const mebibyte = 1024 * 1024;
+
+test('aborting while parsing HTTP error data does not wait for the parser', async t => {
+	const abortController = new AbortController();
+	const reason = new Error('cancelled while parsing');
+	const parseStarted = Promise.withResolvers<void>();
+	const parsedData = Promise.withResolvers<unknown>();
+	const hookErrors: Error[] = [];
+	const result = ky('https://example.com', {
+		timeout: false,
+		signal: abortController.signal,
+		fetch: async () => new Response('{}', {status: 500, headers: {'content-type': 'application/json'}}),
+		async parseJson() {
+			parseStarted.resolve();
+			return parsedData.promise;
+		},
+		hooks: {
+			beforeError: [({error}) => {
+				hookErrors.push(error);
+			}],
+		},
+	}).catch((error: unknown) => error);
+
+	try {
+		await parseStarted.promise;
+		abortController.abort(reason);
+		t.is(await Promise.race([result, delay(200, 'still pending')]), reason);
+		t.deepEqual(hookErrors, [reason]);
+	} finally {
+		parsedData.resolve({});
+		await result;
+	}
+});
+
+test('aborting while reading HTTP error data cancels its reader', async t => {
+	const abortController = new AbortController();
+	const reason = new Error('cancelled while reading');
+	const readStarted = Promise.withResolvers<void>();
+	let bodyController: ReadableStreamDefaultController<Uint8Array>;
+	let cancelled = false;
+	const response = new Response(new ReadableStream<Uint8Array>({
+		start(controller) {
+			bodyController = controller;
+		},
+		pull() {
+			readStarted.resolve();
+		},
+		cancel() {
+			cancelled = true;
+		},
+	}, {highWaterMark: 0}), {status: 500});
+	const hookErrors: Error[] = [];
+	const result = ky('https://example.com', {
+		timeout: false,
+		signal: abortController.signal,
+		hooks: {
+			beforeRequest: [() => response],
+			beforeError: [({error}) => {
+				hookErrors.push(error);
+			}],
+		},
+	}).catch((error: unknown) => error);
+
+	try {
+		await readStarted.promise;
+		abortController.abort(reason);
+		t.is(await Promise.race([result, delay(200, 'still pending')]), reason);
+		t.deepEqual(hookErrors, [reason]);
+		t.true(cancelled);
+	} finally {
+		if (!cancelled) {
+			bodyController!.close();
+		}
+
+		await result;
+	}
+});
+
+test('an error-data parser timeout leaves the request signal active', async t => {
+	const parsedData = Promise.withResolvers<unknown>();
+	let requestSignal: AbortSignal | undefined;
+	let parseCalled = false;
+	try {
+		const error = await t.throwsAsync<HTTPError>(ky('https://example.com', {
+			retry: 0,
+			timeout: 20,
+			async fetch(request) {
+				requestSignal = request.signal;
+				return new Response('{}', {status: 500, headers: {'content-type': 'application/json'}});
+			},
+			async parseJson() {
+				parseCalled = true;
+				return parsedData.promise;
+			},
+		}), {instanceOf: HTTPError});
+
+		t.true(parseCalled);
+		t.is(error?.data, undefined);
+		t.false(requestSignal?.aborted);
+	} finally {
+		parsedData.resolve({});
+	}
+});
 
 const errorResponse = (body: BodyInit | undefined, contentType?: string, status = 400): Response => new Response(body, {
 	status,

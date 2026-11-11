@@ -23,26 +23,18 @@ type RetryTimingDateParts = {
 };
 
 export const getRetryTimingHeader = (headers: Headers): RetryTimingHeader | undefined => {
-	const retryAfter = headers.get('Retry-After');
-	if (retryAfter !== null) {
-		return {value: retryAfter, allowTimestamp: false};
-	}
-
 	// Retry-After is authoritative when present. Only missing Retry-After falls through to rate-limit headers.
-	const rateLimitReset = headers.get('RateLimit-Reset');
-	if (rateLimitReset !== null) {
-		return {value: rateLimitReset, allowTimestamp: true};
-	}
-
-	const rateLimitRetryAfter = headers.get('X-RateLimit-Retry-After'); // Symfony-based services
-	if (rateLimitRetryAfter !== null) {
-		return {value: rateLimitRetryAfter, allowTimestamp: false};
-	}
-
-	const rateLimitResetAlias = headers.get('X-RateLimit-Reset') // GitHub
-		?? headers.get('X-Rate-Limit-Reset'); // Twitter
-	if (rateLimitResetAlias !== null) {
-		return {value: rateLimitResetAlias, allowTimestamp: true};
+	for (const [name, allowTimestamp] of [
+		['Retry-After', false],
+		['RateLimit-Reset', true],
+		['X-RateLimit-Retry-After', false], // Symfony-based services
+		['X-RateLimit-Reset', true], // GitHub
+		['X-Rate-Limit-Reset', true], // Twitter
+	] as const) {
+		const value = headers.get(name);
+		if (value !== null) {
+			return {value, allowTimestamp};
+		}
 	}
 
 	return undefined;

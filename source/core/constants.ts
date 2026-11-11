@@ -2,32 +2,30 @@ import type {Expect, Equal} from '@type-challenges/utils';
 import {type KyOptionsRegistry, type RequestHttpMethod} from '../types/options.js';
 
 export const supportsRequestStreams = (() => {
-	let duplexAccessed = false;
-	let hasContentType = false;
-	const supportsReadableStream = typeof globalThis.ReadableStream === 'function';
-	const supportsRequest = typeof globalThis.Request === 'function';
-
-	if (supportsReadableStream && supportsRequest) {
-		try {
-			hasContentType = new globalThis.Request('https://empty.invalid', {
-				body: new globalThis.ReadableStream(),
-				method: 'POST',
-				// @ts-expect-error - Types are outdated.
-				get duplex() {
-					duplexAccessed = true;
-					return 'half';
-				},
-			}).headers.has('Content-Type');
-		} catch {
-			// Unsupported implementations throw different errors, such as QQBrowser on iOS throwing "unsupported BodyInit type" (see issue #581).
-			return false;
-		}
+	if (typeof globalThis.ReadableStream !== 'function' || typeof globalThis.Request !== 'function') {
+		return false;
 	}
 
-	// Bun and Deno support streaming request bodies but never read the `duplex` option, which the check relies on to tell streaming support apart from WebKit, where the `Request` constructor accepts a stream body that `fetch()` then rejects.
-	const isBunOrDeno = 'Bun' in globalThis || 'Deno' in globalThis;
+	let duplexAccessed = false;
+	try {
+		const hasContentType = new globalThis.Request('https://empty.invalid', {
+			body: new globalThis.ReadableStream(),
+			method: 'POST',
+			// @ts-expect-error - Types are outdated.
+			get duplex() {
+				duplexAccessed = true;
+				return 'half';
+			},
+		}).headers.has('Content-Type');
 
-	return (duplexAccessed || isBunOrDeno) && !hasContentType;
+		// Bun and Deno support streaming request bodies but never read the `duplex` option, which the check relies on to tell streaming support apart from WebKit, where the `Request` constructor accepts a stream body that `fetch()` then rejects.
+		const isBunOrDeno = 'Bun' in globalThis || 'Deno' in globalThis;
+
+		return (duplexAccessed || isBunOrDeno) && !hasContentType;
+	} catch {
+		// Unsupported implementations throw different errors, such as QQBrowser on iOS throwing "unsupported BodyInit type" (see issue #581).
+		return false;
+	}
 })();
 
 export const supportsAbortController = typeof globalThis.AbortController === 'function';

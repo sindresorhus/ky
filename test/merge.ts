@@ -82,6 +82,68 @@ test('the `init` hook copy of `json` keeps nested symbol-keyed values', async t 
 
 // Headers
 
+test('merges own non-enumerable headers and hooks and ignores prototype getters', async t => {
+	const hooks: Hooks = {
+		beforeRequest: [({request}) => {
+			request.headers.set('x-hook', 'ran');
+		}],
+	};
+	const options = Object.defineProperties({}, {
+		headers: {get: () => ({authorization: 'Bearer token'})},
+		hooks: {get: () => hooks},
+	});
+	const api = ky.create({headers: {'x-default': 'kept'}, fetch: echoHeaders});
+	const headers = await api('https://example.com', options).json<Record<string, string>>();
+	t.like(headers, {authorization: 'Bearer token', 'x-hook': 'ran', 'x-default': 'kept'});
+
+	const inheritedHeaders = await api('https://example.com', Object.create(options)).json<Record<string, string>>();
+	t.is(inheritedHeaders.authorization, undefined);
+	t.is(inheritedHeaders['x-hook'], undefined);
+});
+
+test('non-enumerable undefined headers and hooks clear inherited options', async t => {
+	const api = ky.create({
+		headers: {'x-default': 'default'},
+		hooks: {
+			beforeRequest: [({request}) => {
+				request.headers.set('x-hook', 'ran');
+			}],
+		},
+		fetch: echoHeaders,
+	});
+	const options = Object.defineProperties({}, {headers: {value: undefined}, hooks: {value: undefined}});
+	const headers = await api('https://example.com', options).json<Record<string, string>>();
+	t.is(headers['x-default'], undefined);
+	t.is(headers['x-hook'], undefined);
+});
+
+test('rejects a non-enumerable null hooks option', t => {
+	const options = Object.defineProperty({}, 'hooks', {value: null});
+	t.throws(() => ky.create(options), {instanceOf: TypeError, message: 'The `hooks` option must be an object'});
+});
+
+test('headers cleared between merge sources do not return in a later source', t => {
+	const options = validateAndMerge(
+		{headers: {'x-parent': 'parent'}},
+		{headers: undefined},
+		{headers: {'x-child': 'child'}},
+	);
+
+	t.deepEqual(options.headers, {'x-child': 'child'});
+});
+
+test('hooks cleared between merge sources do not return in a later source', t => {
+	const parentHook = () => undefined;
+	const childHook = () => undefined;
+	const options = validateAndMerge(
+		{hooks: {beforeRequest: [parentHook]}},
+		{hooks: undefined},
+		{hooks: {beforeRequest: [childHook]}},
+	);
+
+	t.deepEqual(options.hooks?.beforeRequest, [childHook]);
+});
+
 test('the string "undefined" in header pairs is sent as a value instead of removing the header', async t => {
 	const api = ky.create({headers: {'x-a': '1', 'x-b': '1'}, fetch: echoHeaders});
 
@@ -237,6 +299,20 @@ test('`replaceOption` wrappers nested in `context` are not walked, so large cont
 });
 
 // Hooks
+
+test('merging hook lists preserves their order without changing either input', t => {
+	const parentHook = () => undefined;
+	const childHook = () => undefined;
+	const parent = validateAndMerge({hooks: {beforeRequest: [parentHook]}});
+	const incomingHooks = [childHook];
+	const merged = validateAndMerge(parent, {hooks: {beforeRequest: incomingHooks}});
+
+	t.deepEqual(merged.hooks?.beforeRequest, [parentHook, childHook]);
+	t.not(merged.hooks?.beforeRequest, parent.hooks?.beforeRequest);
+	t.not(merged.hooks?.beforeRequest, incomingHooks);
+	t.deepEqual(parent.hooks?.beforeRequest, [parentHook]);
+	t.deepEqual(incomingHooks, [childHook]);
+});
 
 test('`replaceOption(undefined)` on a single hook type clears only that hook type', async t => {
 	const calls: string[] = [];

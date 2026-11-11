@@ -6,8 +6,8 @@ import {TimeoutError} from '../errors/TimeoutError.js';
 import {ForceRetryError} from '../errors/ForceRetryError.js';
 
 // Handles cross-realm cases (e.g., iframes, different JS contexts) where `instanceof` fails.
-const isErrorType = (error: unknown, cls: {name: string}): boolean =>
-	error instanceof (cls as any) || ((error as any)?.isKyError === true && (error as any)?.name === cls.name);
+const isErrorType = (error: unknown, errorType: {name: string}): boolean =>
+	error instanceof (errorType as any) || (isKyError(error) && error.name === errorType.name);
 
 /**
 Type guard to check if an error is a `KyError`.

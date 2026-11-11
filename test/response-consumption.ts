@@ -1,8 +1,125 @@
+import {setTimeout as delay} from 'node:timers/promises';
 import test from 'ava';
 import ky, {HTTPError} from '../source/index.js';
 import {createHttpTestServer} from './helpers/create-http-test-server.js';
 
 const binary = Buffer.from([0, 255, 128, 13, 10, 0, 195, 40]);
+
+test('a zero timeout allows an immediately available shortcut body', async t => {
+	t.is(await ky('https://example.com', {
+		timeout: 0,
+		fetch: async () => new Response('ready'),
+	}).text(), 'ready');
+});
+
+for (const totalTimeout of [false, 10_000] as const) {
+	test(`an abort inside a response hook wins over its return value with totalTimeout ${totalTimeout}`, async t => {
+		const abortController = new AbortController();
+		const reason = new Error('cancelled in hook');
+		const hookErrors: Error[] = [];
+		let cancelled = false;
+		const response = new Response(new ReadableStream({
+			cancel() {
+				cancelled = true;
+			},
+		}));
+		t.teardown(async () => response.body?.cancel());
+
+		await t.throwsAsync(ky('https://example.com', {
+			totalTimeout,
+			signal: abortController.signal,
+			hooks: {
+				beforeRequest: [() => {
+					abortController.abort(reason);
+					return response;
+				}],
+				beforeError: [({error}) => {
+					hookErrors.push(error);
+				}],
+			},
+		}), {is: reason});
+
+		t.deepEqual(hookErrors, [reason]);
+		t.true(cancelled);
+	});
+}
+
+for (const method of ['text', 'json', 'arrayBuffer', 'blob', 'formData', 'bytes'] as const) {
+	const run = method === 'bytes' && typeof Response.prototype.bytes !== 'function' ? test.skip : test;
+	run(`${method} shortcut aborts while reading a response supplied by a hook`, async t => {
+		const abortController = new AbortController();
+		const reason = new Error('cancelled');
+		const hookErrors: Error[] = [];
+		const readStarted = Promise.withResolvers<void>();
+		let bodyController: ReadableStreamDefaultController<Uint8Array>;
+		const response = new Response(new ReadableStream<Uint8Array>({
+			start(controller) {
+				bodyController = controller;
+			},
+		}), {headers: {'content-type': 'application/x-www-form-urlencoded'}});
+		const readMethod = method === 'json' ? 'text' : method;
+		const nativeRead = response[readMethod].bind(response);
+		Object.defineProperty(response, readMethod, {
+			async value() {
+				readStarted.resolve();
+				return nativeRead();
+			},
+		});
+
+		const result = ky('https://example.com', {
+			timeout: false,
+			signal: abortController.signal,
+			hooks: {
+				beforeRequest: [() => response],
+				beforeError: [({error}) => {
+					hookErrors.push(error);
+				}],
+			},
+		})[method]().catch((error: unknown) => error);
+
+		try {
+			await readStarted.promise;
+			abortController.abort(reason);
+			t.is(await Promise.race([result, delay(200, 'still pending')]), reason);
+			t.deepEqual(hookErrors, [reason]);
+		} finally {
+			// The hook owns this independent stream, so it must stop its source when the caller gives up on the read.
+			bodyController!.close();
+		}
+	});
+}
+
+test('text shortcut aborts when another caller signal listener stops propagation', async t => {
+	const abortController = new AbortController();
+	abortController.signal.addEventListener('abort', event => {
+		event.stopImmediatePropagation();
+	});
+	const reason = new Error('cancelled');
+	const readStarted = Promise.withResolvers<void>();
+	let bodyController: ReadableStreamDefaultController<Uint8Array>;
+	const response = new Response(new ReadableStream<Uint8Array>({
+		start(controller) {
+			bodyController = controller;
+		},
+		pull() {
+			readStarted.resolve();
+		},
+	}, {highWaterMark: 0}));
+
+	const result = ky('https://example.com', {
+		timeout: false,
+		signal: abortController.signal,
+		fetch: async () => response,
+	}).text().catch((error: unknown) => error);
+
+	try {
+		await readStarted.promise;
+		abortController.abort(reason);
+		t.is(await Promise.race([result, delay(200, 'still pending')]), reason);
+	} finally {
+		bodyController!.close();
+	}
+});
 
 // Fetch's Body mixin consumes bytes without text decoding for these methods.
 // https://fetch.spec.whatwg.org/#body-mixin
@@ -240,6 +357,11 @@ test('each body shortcut advertises exactly one media type', async t => {
 	const accepts: Record<string, string | undefined> = {};
 
 	for (const type of ['json', 'text', 'formData', 'arrayBuffer', 'blob', 'bytes'] as const) {
+		if (type === 'bytes' && typeof Response.prototype.bytes !== 'function') {
+			accepts[type] = undefined;
+			continue;
+		}
+
 		// eslint-disable-next-line no-await-in-loop
 		await ky('https://example.com', {
 			retry: 0,

@@ -90,6 +90,7 @@ test('Retry-After numbers are never treated as timestamps', t => {
 });
 
 for (const [description, headers, expected] of [
+	['Retry-After over RateLimit-Reset', {'Retry-After': '0', 'RateLimit-Reset': '1'}, {value: '0', allowTimestamp: false}],
 	['RateLimit-Reset over X-RateLimit-Retry-After', {'RateLimit-Reset': '1', 'X-RateLimit-Retry-After': '2'}, {value: '1', allowTimestamp: true}],
 	['X-RateLimit-Retry-After over X-RateLimit-Reset', {'X-RateLimit-Retry-After': '2', 'X-RateLimit-Reset': '3'}, {value: '2', allowTimestamp: false}],
 	['X-RateLimit-Reset over X-Rate-Limit-Reset', {'X-RateLimit-Reset': '3', 'X-Rate-Limit-Reset': '4'}, {value: '3', allowTimestamp: true}],
@@ -101,6 +102,18 @@ for (const [description, headers, expected] of [
 
 test('an empty X-RateLimit-Retry-After does not fall back to a reset header', t => {
 	t.deepEqual(getRetryTimingHeader(new Headers({'X-RateLimit-Retry-After': '', 'X-RateLimit-Reset': '3'})), {value: '', allowTimestamp: false});
+});
+
+test('an empty X-RateLimit-Reset does not fall back to its alias', t => {
+	t.deepEqual(getRetryTimingHeader(new Headers({'X-RateLimit-Reset': '', 'X-Rate-Limit-Reset': '4'})), {value: '', allowTimestamp: true});
+});
+
+test('the last retry timing header alias is used when other headers are absent', t => {
+	t.deepEqual(getRetryTimingHeader(new Headers({'X-Rate-Limit-Reset': '4'})), {value: '4', allowTimestamp: true});
+});
+
+test('missing retry timing headers return undefined', t => {
+	t.is(getRetryTimingHeader(new Headers()), undefined);
 });
 
 test('HTTP dates with a year below 100 are not mapped to the 1900s', t => {

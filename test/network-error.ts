@@ -1,6 +1,27 @@
 import test from 'ava';
 import ky, {NetworkError, isNetworkError} from '../source/index.js';
 
+test('a non-network stream error reaches beforeError unchanged', async t => {
+	const cause = new Error('body failed');
+	const hookErrors: Error[] = [];
+	await t.throwsAsync(ky('https://example.com', {
+		retry: 0,
+		fetch: async () => new Response(new ReadableStream({
+			start(controller) {
+				controller.error(cause);
+			},
+		})),
+		hooks: {
+			beforeError: [({error}) => {
+				hookErrors.push(error);
+				return error;
+			}],
+		},
+	}).text(), {is: cause});
+
+	t.deepEqual(hookErrors, [cause]);
+});
+
 test('NetworkError refers to the failed outgoing request', async t => {
 	const requests: Request[] = [];
 	const cause = new TypeError('fetch failed');

@@ -1533,6 +1533,8 @@ console.log(json);
 
 Fetch (and hence Ky) has built-in support for request cancellation through the [`AbortController` API](https://developer.mozilla.org/en-US/docs/Web/API/AbortController). [Read more.](https://developers.google.com/web/updates/2017/09/abortable-fetch)
 
+Aborting also stops Ky's body shortcuts from waiting for a response supplied by a hook or a custom `fetch`. If that response uses an independent stream, its source must stop producing data itself.
+
 Example:
 
 ```js

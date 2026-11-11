@@ -20,32 +20,27 @@ export const promiseWithTimeout = async <Value>(
 	promise: Promise<Value>,
 	timeoutInMilliseconds: number,
 	errorMessage: string,
-): Promise<Value> => new Promise((resolve, reject) => {
+): Promise<Value> => {
+	const {promise: timeoutPromise, reject} = Promise.withResolvers<never>();
 	const timeoutIdentifier = setTimeout(() => {
 		reject(new Error(errorMessage));
 	}, timeoutInMilliseconds);
 
-	promise
-		.then(value => {
-			clearTimeout(timeoutIdentifier);
-			resolve(value);
-		})
-		.catch((error: unknown) => {
-			clearTimeout(timeoutIdentifier);
-			reject(error instanceof Error ? error : new Error(String(error)));
-		});
-});
+	try {
+		return await Promise.race([promise, timeoutPromise]);
+	} catch (error: unknown) {
+		throw error instanceof Error ? error : new Error(String(error));
+	} finally {
+		clearTimeout(timeoutIdentifier);
+	}
+};
 
 export const browserTest = (title: string, browserTypes: BrowserType[], run: Run) => {
 	for (const browserType of browserTypes) {
 		test.serial(`${browserType.name()} - ${title}`, async t => {
 			t.timeout(BROWSER_TOTAL_TIMEOUT_MS);
 
-			const browser = await promiseWithTimeout(
-				browserType.launch({devtools: PWDEBUG}),
-				BROWSER_TEST_TIMEOUT_MS,
-				`${browserType.name()} launch timed out`,
-			);
+			const browser = await browserType.launch({devtools: PWDEBUG, timeout: BROWSER_TEST_TIMEOUT_MS});
 			const pagePromise = promiseWithTimeout(
 				browser.newPage(),
 				BROWSER_TEST_TIMEOUT_MS,

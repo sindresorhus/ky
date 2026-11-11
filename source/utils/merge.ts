@@ -208,11 +208,8 @@ function newHookValue<K extends keyof Hooks>(original: Hooks, incoming: Hooks, p
 		throw new TypeError(`\`hooks.${property}\` must be an array of functions`);
 	}
 
-	if (isReplace) {
-		return [...(value ?? [])] as NormalizedHooks[K];
-	}
-
-	return deepMerge<NormalizedHooks[K]>(original[property] ?? [], value ?? []);
+	const originalHooks = isReplace ? [] : original[property] ?? [];
+	return [...originalHooks, ...(value ?? [])] as NormalizedHooks[K];
 }
 
 export const mergeHooks = (original: Hooks = {}, incoming: Hooks = {}): NormalizedHooks => {
@@ -309,14 +306,13 @@ const appendSearchParameters = (target: any, source: any): URLSearchParams => {
 			for (const [key, value] of Object.entries(input)) {
 				// A `replaceOption()` wrapper is unwrapped here, because this branch stringifies every value, so a wrapper that reached it would land in the URL as `[object Object]`. A wrapped value replaces the inherited values of its key instead of being added to them.
 				const {isReplace, value: entry} = getReplaceState(value);
-				if (entry === undefined) {
+				if (entry === undefined || isReplace) {
 					result.delete(key);
+				}
+
+				if (entry === undefined) {
 					deleted.add(key);
 				} else {
-					if (isReplace) {
-						result.delete(key);
-					}
-
 					result.append(key, String(entry));
 				}
 			}
@@ -336,11 +332,21 @@ const appendSearchParameters = (target: any, source: any): URLSearchParams => {
 	return result;
 };
 
+const getRootOptionEntries = (options: Partial<Options>) => {
+	const entries = Object.entries(options);
+	// Include own headers and hooks even when they are non-enumerable.
+	for (const key of ['headers', 'hooks'] as const) {
+		if (!entries.some(([option]) => option === key) && Object.hasOwn(options, key)) {
+			entries.push([key, options[key]]);
+		}
+	}
+
+	return entries;
+};
+
 // TODO: Make this strongly-typed (no `any`).
 const deepMergeInternal = <T>(isRoot: boolean, ...sources: Array<Partial<T> | undefined>): T => {
 	let returnValue: any = {};
-	let headers: KyHeadersInit = {};
-	let hooks = {};
 	let searchParameters: any;
 	const signals: AbortSignal[] = [];
 
@@ -352,7 +358,8 @@ const deepMergeInternal = <T>(isRoot: boolean, ...sources: Array<Partial<T> | un
 
 			returnValue = [...returnValue, ...source];
 		} else if (isObject(source)) {
-			for (let [key, value] of Object.entries(source)) {
+			const entries = isRoot ? getRootOptionEntries(source as Partial<Options>) : Object.entries(source);
+			for (let [key, value] of entries) {
 				const replaceState = getReplaceState(value);
 				const {isReplace} = replaceState;
 				value = replaceState.value;
@@ -373,6 +380,21 @@ const deepMergeInternal = <T>(isRoot: boolean, ...sources: Array<Partial<T> | un
 					throw new TypeError('The `headers` option must not be `null`. Use `undefined` to clear it.');
 				}
 
+				// Scoped to the root options level so it never rewrites nested user data that
+				// happens to contain a `hooks` key (e.g. a `json` request body).
+				// Every value but `undefined` goes through `mergeHooks`, which rejects a bad shape, `null` included, so a later layer cannot hide it.
+				if (isRoot && key === 'hooks' && (isReplace || value !== undefined)) {
+					returnValue.hooks = mergeHooks(isReplace ? {} : returnValue.hooks, value as Hooks | undefined);
+					continue;
+				}
+
+				// Scoped to the root options level so it never rewrites nested user data that
+				// happens to contain a `headers` key (e.g. a `json` request body).
+				if (isRoot && key === 'headers' && (isReplace || isObject(value))) {
+					returnValue.headers = mergeHeaderContainers(isReplace ? {} : returnValue.headers ?? {}, value as KyHeadersInit);
+					continue;
+				}
+
 				// Special handling for context - shallow merge only.
 				// Scoped to the root options level so it never rewrites nested user data that
 				// happens to contain a `context` key (e.g. a `json` request body).
@@ -383,13 +405,10 @@ const deepMergeInternal = <T>(isRoot: boolean, ...sources: Array<Partial<T> | un
 					}
 
 					// Shallow merge: always create a new object to prevent mutation bugs
+					const inheritedContext = value === undefined || isReplace ? undefined : returnValue.context;
 					returnValue = {
 						...returnValue,
-						context: value === undefined
-							? {}
-							: (isReplace
-								? {...value}
-								: {...returnValue.context, ...value}),
+						context: {...inheritedContext, ...value},
 					};
 					continue;
 				}
@@ -444,27 +463,6 @@ const deepMergeInternal = <T>(isRoot: boolean, ...sources: Array<Partial<T> | un
 				}
 
 				returnValue = {...returnValue, [key]: value};
-			}
-
-			// Scoped to the root options level so it never rewrites nested user data that
-			// happens to contain a `hooks` key (e.g. a `json` request body).
-			// Every value but `undefined` goes through `mergeHooks`, which rejects a bad shape, `null` included, so a later layer cannot hide it.
-			if (isRoot && (source as any).hooks !== undefined) {
-				const {value: hookValue, isReplace} = getReplaceState((source as any).hooks);
-				hooks = isReplace
-					? mergeHooks({}, hookValue)
-					: mergeHooks(hooks, hookValue);
-
-				returnValue.hooks = hooks;
-			}
-
-			// Scoped to the root options level so it never rewrites nested user data that
-			// happens to contain a `headers` key (e.g. a `json` request body).
-			if (isRoot && isObject((source as any).headers)) {
-				const {value: headerValue, isReplace} = getReplaceState((source as any).headers);
-				headers = mergeHeaderContainers(isReplace ? {} : headers, headerValue as KyHeadersInit);
-
-				returnValue.headers = headers;
 			}
 		}
 	}

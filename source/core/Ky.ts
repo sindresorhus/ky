@@ -65,19 +65,49 @@ const timedOut = Symbol('timedOut');
 
 const getCurrentTime = (): number => globalThis.performance?.now() ?? Date.now();
 
-// Settles like `promise`, or resolves with `timedOut` once `milliseconds` pass first. The timer is cleared as soon as `promise` settles.
-// eslint-disable-next-line @typescript-eslint/promise-function-async
-const raceWithTimeout = <T>(promise: Promise<T>, milliseconds: number): Promise<T | typeof timedOut> => Promise.race([
-	promise,
-	new Promise<typeof timedOut>(resolve => {
-		const timeoutId = setTimeout(() => {
-			resolve(timedOut);
-		}, milliseconds);
-		void promise.finally(() => {
-			clearTimeout(timeoutId);
-		}).catch(() => undefined);
-	}),
-]);
+// Settles like `promise`, or resolves with `timedOut` once `milliseconds` pass first. The timer and abort listener are released as soon as the race settles.
+// Cleanup also runs when an abort or timeout wins before the operation settles.
+const raceWithTimeout = async <T>(promise: Promise<T>, milliseconds: number, sourceSignal?: AbortSignal): Promise<T | typeof timedOut> => {
+	// An earlier listener on the source signal can stop its abort event. Listen on a dependent signal instead.
+	const signal = sourceSignal ? AbortSignal.any([sourceSignal]) : undefined;
+	let timeoutId: ReturnType<typeof setTimeout> | undefined;
+	let abortListener: (() => void) | undefined;
+	try {
+		const abortPromise = new Promise<never>((_resolve, reject) => {
+			// Check inside the executor so an already-aborted signal still races the already-started promise and its rejection is handled.
+			signal?.throwIfAborted();
+			if (!signal) {
+				return;
+			}
+
+			abortListener = () => {
+				// eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- AbortSignal reasons can be any value and must be preserved exactly.
+				reject(signal.reason);
+			};
+
+			// The signal was checked above, and nothing ran since, so it cannot have aborted before the listener is added.
+			signal.addEventListener('abort', abortListener, {once: true});
+		});
+		const promises: Array<Promise<T | typeof timedOut>> = [promise, abortPromise];
+		if (milliseconds !== Number.POSITIVE_INFINITY) {
+			promises.push(new Promise<typeof timedOut>(resolve => {
+				timeoutId = setTimeout(() => {
+					resolve(timedOut);
+				}, milliseconds);
+			}));
+		}
+
+		return await Promise.race(promises);
+	} finally {
+		clearTimeout(timeoutId);
+		if (abortListener) {
+			signal?.removeEventListener('abort', abortListener);
+		}
+
+		// Abort takes precedence over either race result, after the timer and listener are released.
+		signal?.throwIfAborted();
+	}
+};
 
 // Only a returned request or response has a body to release.
 const cancelReturnedBody = (value: unknown): void => {
@@ -88,9 +118,7 @@ const cancelReturnedBody = (value: unknown): void => {
 
 // Releases the body of a value whose owner already gave up on it, once the operation settles with something. The promise is abandoned on purpose, so its rejection is swallowed rather than surfacing as an unhandled rejection.
 const releaseWhenSettled = (operationPromise: Promise<unknown>): void => {
-	void operationPromise.then(value => {
-		cancelReturnedBody(value);
-	}).catch(() => undefined);
+	void operationPromise.then(cancelReturnedBody).catch(() => undefined);
 };
 
 type ErrorDataTimeout = {
@@ -133,12 +161,13 @@ const isJsonContentType = (contentType: string): boolean => {
 };
 
 // Reads an error body as text. Returns `undefined` when the body cannot be read or is larger than `maxErrorResponseBodySize`, and `timedOut` when the read takes longer than `milliseconds`.
-const readResponseText = async (response: Response, milliseconds: number): Promise<string | typeof timedOut | undefined> => {
+const readResponseText = async (response: Response, milliseconds: number, signal?: AbortSignal): Promise<string | typeof timedOut | undefined> => {
 	const {body} = response;
 	if (!body) {
 		try {
-			return await response.text();
+			return await raceWithTimeout(response.text(), milliseconds, signal);
 		} catch {
+			signal?.throwIfAborted();
 			return undefined;
 		}
 	}
@@ -168,7 +197,6 @@ const readResponseText = async (response: Response, milliseconds: number): Promi
 
 				totalBytes += value.byteLength;
 				if (totalBytes > maxErrorResponseBodySize) {
-					void reader.cancel().catch(() => undefined);
 					return undefined;
 				}
 
@@ -186,12 +214,12 @@ const readResponseText = async (response: Response, milliseconds: number): Promi
 		return chunks.join('');
 	})();
 
-	const result = await raceWithTimeout(readAll, milliseconds);
-	if (result === timedOut) {
+	try {
+		return await raceWithTimeout(readAll, milliseconds, signal);
+	} finally {
+		// Cancel the owned reader on every exit without waiting for cancellation of other tee branches.
 		void reader.cancel().catch(() => undefined);
 	}
-
-	return result;
 };
 
 const invalidSchemaMessage = 'The `schema` argument must follow the Standard Schema specification';
@@ -403,7 +431,7 @@ export class Ky {
 				// This implementation is shared by every body method, so its return type has to satisfy all of them. The parsed value is whatever `parseJson` or `JSON.parse` produced, which is `any` at this boundary.
 				let parsedResult: any;
 				try {
-					parsedResult = await ky.#raceWithTotalTimeout(async () => {
+					parsedResult = await ky.#raceWithTimeout(async () => {
 						const jsonValue = text === '' && schema !== undefined && !ky.#options.parseJson
 							? undefined
 							: await ky.#parseJson(text, request, response);
@@ -445,8 +473,8 @@ export class Ky {
 	#originalRequest?: Request;
 	#requestBodyCanBeCancelled = false;
 	readonly #userProvidedAbortSignal: AbortSignal | undefined;
-	readonly #beforeRetryHookErrors = new WeakSet<Error>();
-	#cachedNormalizedOptions: NormalizedOptions | undefined;
+	// A beforeRetry hook failure ends the pipeline, so only one error needs to bypass beforeError.
+	#beforeRetryHookError?: Error;
 	// When the `totalTimeout` budget runs out, or `Infinity` without a `totalTimeout`.
 	readonly #deadline: number;
 	// Responses returned by a `beforeRequest` or `beforeRetry` hook. They are used as-is, so a failing status throws instead of being retried.
@@ -606,7 +634,6 @@ export class Ky {
 			// Read before the `afterResponse` hooks run, since they can replace the response.
 			const responseFromHook = this.#hookResponses.has(response);
 
-			let retryError: Error | undefined;
 			try {
 				// eslint-disable-next-line no-await-in-loop
 				response = await this.#runAfterResponseHooks(response);
@@ -615,35 +642,31 @@ export class Ky {
 					throw error;
 				}
 
-				retryError = error;
+				// eslint-disable-next-line no-await-in-loop
+				response = await this.#retryFromError(error);
+				continue;
 			}
 
-			if (retryError === undefined) {
-				const currentResponse: Response = response;
+			// Opaque responses (`response.type === 'opaque'`) from `no-cors` requests always have `status: 0` and `ok: false`, but this is not a failure - the actual status is hidden by the browser.
+			if (response.ok || response.type === 'opaque' || !this.#shouldThrowHttpErrors(response)) {
+				break;
+			}
 
-				// Opaque responses (`response.type === 'opaque'`) from `no-cors` requests always have `status: 0` and `ok: false`, but this is not a failure - the actual status is hidden by the browser.
-				if (currentResponse.ok || currentResponse.type === 'opaque' || !this.#shouldThrowHttpErrors(currentResponse)) {
-					break;
-				}
+			// `request` must reflect the request that actually failed, but `options` stays as Ky's
+			// normalized options snapshot. Replacement `Request` instances do not preserve the
+			// original `BodyInit`, so trying to make `options` mirror arbitrary requests would be lossy.
+			const httpError: HTTPError = new HTTPError(response, this.#getResponseRequest(response), this.#getNormalizedOptions());
+			// eslint-disable-next-line no-await-in-loop
+			httpError.data = await this.#getResponseData(response);
+			this.#throwIfAbortedByUser();
+			this.#throwIfTotalTimeoutExhausted();
 
-				// `request` must reflect the request that actually failed, but `options` stays as Ky's
-				// normalized options snapshot. Replacement `Request` instances do not preserve the
-				// original `BodyInit`, so trying to make `options` mirror arbitrary requests would be lossy.
-				const httpError: HTTPError = new HTTPError(currentResponse, this.#getResponseRequest(currentResponse), this.#getNormalizedOptions());
-				// eslint-disable-next-line no-await-in-loop
-				httpError.data = await this.#getResponseData(currentResponse);
-				this.#throwIfAbortedByUser();
-				this.#throwIfTotalTimeoutExhausted();
-
-				if (responseFromHook) {
-					throw httpError;
-				}
-
-				retryError = httpError;
+			if (responseFromHook) {
+				throw httpError;
 			}
 
 			// eslint-disable-next-line no-await-in-loop
-			response = await this.#retryFromError(retryError);
+			response = await this.#retryFromError(httpError);
 		}
 
 		this.#decorateResponse(response);
@@ -707,7 +730,7 @@ export class Ky {
 		let shouldRetryOverride = false;
 		const {shouldRetry} = retry;
 		if (shouldRetry !== undefined) {
-			const result = await this.#raceWithTotalTimeout(async () => shouldRetry({error: errorObject, retryCount: this.#retryCount + 1}));
+			const result = await this.#raceWithTimeout(async () => shouldRetry({error: errorObject, retryCount: this.#retryCount + 1}));
 			this.#throwIfAbortedByUser();
 			if (result === timedOut) {
 				throw new TimeoutError(this.#sentRequest);
@@ -726,11 +749,7 @@ export class Ky {
 			if (!shouldRetryOverride && !retry.retryOnTimeout) {
 				throw error;
 			}
-
-			return this.#calculateDelay(retry, error);
-		}
-
-		if (isHTTPError(error)) {
+		} else if (isHTTPError(error)) {
 			if (!shouldRetryOverride && !retry.statusCodes.includes(error.response.status)) {
 				throw error;
 			}
@@ -750,12 +769,8 @@ export class Ky {
 			if (!shouldRetryOverride && error.response.status === 413) {
 				throw error;
 			}
-
-			return this.#calculateDelay(retry, error);
-		}
-
-		// Only retry known retriable error types. Unknown errors (e.g., programming bugs) are not retried.
-		if (!shouldRetryOverride && !isNetworkError(error)) {
+		} else if (!shouldRetryOverride && !isNetworkError(error)) {
+			// Only retry known retriable error types. Unknown errors (e.g., programming bugs) are not retried.
 			throw error;
 		}
 
@@ -787,7 +802,7 @@ export class Ky {
 		}
 
 		// Errors thrown by beforeRetry hooks must propagate unchanged.
-		if (this.#beforeRetryHookErrors.has(error)) {
+		if (this.#beforeRetryHookError === error) {
 			throw error;
 		}
 
@@ -827,7 +842,7 @@ export class Ky {
 		// Even with request timeouts disabled, bound error-body reads so retries and error propagation
 		// cannot be stalled indefinitely by never-ending response streams.
 		const readTimeout = this.#getErrorDataTimeout(request);
-		const text = await readResponseText(response, readTimeout.milliseconds);
+		const text = await readResponseText(response, readTimeout.milliseconds, this.#userProvidedAbortSignal);
 		if (text === timedOut) {
 			throwIfTotalTimeoutReached(readTimeout);
 			return undefined;
@@ -843,7 +858,10 @@ export class Ky {
 
 		const parseTimeout = this.#getErrorDataTimeout(request);
 		// Unparsable error data is given up on, like unreadable error data.
-		const data = await raceWithTimeout(Promise.resolve().then(() => this.#parseJson(text, request, response)), parseTimeout.milliseconds).catch(() => undefined);
+		const data = await raceWithTimeout(Promise.resolve().then(() => this.#parseJson(text, request, response)), parseTimeout.milliseconds, this.#userProvidedAbortSignal).catch(() => {
+			this.#throwIfAbortedByUser();
+			return undefined;
+		});
 		if (data === timedOut) {
 			throwIfTotalTimeoutReached(parseTimeout);
 			return undefined;
@@ -887,13 +905,9 @@ export class Ky {
 			await this.#throwProcessedError(error, failedRequest);
 		}
 
-		const bodyPromise = createBodyPromise();
-
 		let result: unknown;
 		try {
-			result = timeoutMilliseconds === undefined
-				? await bodyPromise
-				: await raceWithTimeout(bodyPromise, timeoutMilliseconds);
+			result = await this.#raceWithTimeout(createBodyPromise, timeoutMilliseconds);
 		} catch (error: unknown) {
 			if (this.#userProvidedAbortSignal?.aborted) {
 				await this.#throwProcessedError(this.#userProvidedAbortSignal.reason, failedRequest);
@@ -902,17 +916,14 @@ export class Ky {
 			if (this.#getRemainingTotalTimeout() !== 0) {
 				// A connection dropped while streaming the body surfaces as a raw runtime `TypeError`. Wrap it like fetch-phase network errors so it is recognizable and runs `beforeError` hooks.
 				// This only happens on the awaited path, so a body that fails after the timeout already won does not run the hooks again.
-				if (isRawNetworkError(error)) {
-					await this.#throwProcessedError(new NetworkError(failedRequest, {cause: error as Error}), failedRequest);
-				}
-
-				await this.#throwProcessedError(error, failedRequest);
+				const bodyError = isRawNetworkError(error) ? new NetworkError(failedRequest, {cause: error}) : error;
+				await this.#throwProcessedError(bodyError, failedRequest);
 			}
 
 			result = timedOut;
 		}
 
-		// A cancellation is part of the request lifecycle, so it must not resolve as a successful body read just because the bytes happened to arrive first. `.json()` already gets this check for free through `#raceWithTotalTimeout()`, which is why the shortcuts used to disagree here.
+		// A cancellation is part of the request lifecycle, so it must not resolve as a successful body read just because the bytes happened to arrive first. `.json()` already gets this check for free through `#raceWithTimeout()`, which is why the shortcuts used to disagree here.
 		if (this.#userProvidedAbortSignal?.aborted) {
 			await this.#throwProcessedError(this.#userProvidedAbortSignal.reason, failedRequest);
 		}
@@ -928,45 +939,21 @@ export class Ky {
 		return result;
 	}
 
-	async #raceWithTotalTimeout<T>(operation: () => Promise<T>): Promise<T | typeof timedOut> {
+	// Hooks and parsing use the remaining total budget. Body reads can supply a shorter per-attempt timeout, with the same abort and cleanup ownership.
+	async #raceWithTimeout<T>(operation: () => Promise<T>, milliseconds = this.#getRemainingTotalTimeout()): Promise<T | typeof timedOut> {
 		const abortSignal = this.#userProvidedAbortSignal;
 		abortSignal?.throwIfAborted();
 
-		const remainingTotal = this.#getRemainingTotalTimeout();
-		if (remainingTotal === 0) {
+		if (this.#getRemainingTotalTimeout() === 0) {
 			this.#abortController?.abort();
 			return timedOut;
 		}
 
-		let timeoutId: ReturnType<typeof setTimeout> | undefined;
-		let abortListener: (() => void) | undefined;
 		let operationPromise: Promise<T> | undefined;
 		try {
-			const abortPromise = new Promise<never>((_resolve, reject) => {
-				if (!abortSignal) {
-					return;
-				}
-
-				abortListener = () => {
-					// eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- AbortSignal reasons can be any value and must be preserved exactly.
-					reject(abortSignal.reason);
-				};
-
-				// The signal was checked above, and nothing ran since, so it cannot have aborted before the listener is added.
-				abortSignal.addEventListener('abort', abortListener, {once: true});
-			});
 			operationPromise = operation();
+			const result = await raceWithTimeout(operationPromise, milliseconds, abortSignal);
 
-			if (remainingTotal === Number.POSITIVE_INFINITY) {
-				return await Promise.race([operationPromise, abortPromise]);
-			}
-
-			const timeoutPromise = new Promise<typeof timedOut>(resolve => {
-				timeoutId = setTimeout(() => {
-					resolve(timedOut);
-				}, remainingTotal);
-			});
-			const result = await Promise.race([operationPromise, timeoutPromise, abortPromise]);
 			if (result === timedOut || this.#getRemainingTotalTimeout() === 0) {
 				this.#abortController?.abort();
 
@@ -996,11 +983,6 @@ export class Ky {
 			}
 
 			throw error;
-		} finally {
-			clearTimeout(timeoutId);
-			if (abortListener) {
-				abortSignal?.removeEventListener('abort', abortListener);
-			}
 		}
 	}
 
@@ -1020,7 +1002,10 @@ export class Ky {
 	#shouldThrowHttpErrors(response: Response): boolean {
 		const {throwHttpErrors} = this.#options;
 		try {
-			return typeof throwHttpErrors === 'function' ? throwHttpErrors(response.status) : throwHttpErrors;
+			const shouldThrow = typeof throwHttpErrors === 'function' ? throwHttpErrors(response.status) : throwHttpErrors;
+			this.#throwIfAbortedByUser();
+			this.#throwIfTotalTimeoutExhausted(this.#getResponseRequest(response));
+			return shouldThrow;
 		} catch (error: unknown) {
 			cancelBody(response);
 			throw error;
@@ -1041,7 +1026,7 @@ export class Ky {
 	async #runBeforeRequestHooks(): Promise<Response | undefined> {
 		for (const hook of this.#options.hooks.beforeRequest) {
 			// eslint-disable-next-line no-await-in-loop
-			const result = await this.#raceWithTotalTimeout(async () => hook({
+			const result = await this.#raceWithTimeout(async () => hook({
 				request: this.request,
 				options: this.#getNormalizedOptions(),
 				retryCount: 0,
@@ -1073,7 +1058,7 @@ export class Ky {
 			let modifiedResponse;
 			try {
 				// eslint-disable-next-line no-await-in-loop
-				modifiedResponse = await this.#raceWithTotalTimeout(async () => hook({
+				modifiedResponse = await this.#raceWithTimeout(async () => hook({
 					// Deliberately `this.request`, which `#fetch()` has already replaced with the clone prepared for a retry, so its body is still unread. A hook that forces a retry with `ky.retry({request: new Request(request)})` depends on being able to copy an unconsumed request from here.
 					request: this.request,
 					options: this.#getNormalizedOptions(),
@@ -1164,7 +1149,7 @@ export class Ky {
 			let hookResult: Awaited<ReturnType<typeof hook>> | typeof timedOut;
 			try {
 				// eslint-disable-next-line no-await-in-loop
-				hookResult = await this.#raceWithTotalTimeout(async () => hook({
+				hookResult = await this.#raceWithTimeout(async () => hook({
 					request: this.request,
 					options: this.#getNormalizedOptions(),
 					error: NonError.wrap(error),
@@ -1176,7 +1161,7 @@ export class Ky {
 
 				// Preserve the original request error path (`throw error`) so beforeError hooks can still run. `isError` rather than `instanceof`, so a cross-realm error is recognised the same way `#throwProcessedError` does.
 				if (isError(hookError) && hookError !== error) {
-					this.#beforeRetryHookErrors.add(hookError);
+					this.#beforeRetryHookError = hookError;
 				}
 
 				throw hookError;
@@ -1225,17 +1210,18 @@ export class Ky {
 		const retryRequest = this.#retryLimit > 0 ? this.#withManagedSignal(this.request.clone()) : undefined;
 		const request = this.#wrapRequestWithUploadProgress(this.request);
 
-		// Cloning is done here to prepare in advance for retries.
-		// Skip cloning when retries are disabled - cloning a streaming body calls ReadableStream#tee()
-		// which buffers the entire stream in memory, causing excessive memory usage for large uploads.
-		this.#originalRequest = request;
-		if (retryRequest) {
-			this.request = retryRequest;
-			this.#requestBodyCanBeCancelled = true;
-		}
-
 		try {
 			const effectiveTimeout = this.#getEffectiveTimeout();
+
+			// Cloning is done here to prepare in advance for retries.
+			// Skip cloning when retries are disabled - cloning a streaming body calls ReadableStream#tee()
+			// which buffers the entire stream in memory, causing excessive memory usage for large uploads.
+			// Keep these assignments inside the try, after the timeout check: if preparation exhausted the budget, the catch must still see the last sent request and release the unused retry clone.
+			this.#originalRequest = request;
+			if (retryRequest) {
+				this.request = retryRequest;
+				this.#requestBodyCanBeCancelled = true;
+			}
 
 			// Called unbound so a native `window.fetch` is not invoked with the options object as `this`, which throws "Illegal invocation" in browsers.
 			const {fetch} = this.#options;
@@ -1259,14 +1245,16 @@ export class Ky {
 
 			return this.#setResponseRequest(response, request);
 		} catch (error) {
+			cancelBody(retryRequest, this.request);
+			cancelBody(request, this.request);
 			this.#throwIfAbortedByUser();
 			if (this.#getRemainingTotalTimeout() === 0) {
 				this.#abortController?.abort();
-				throw new TimeoutError(request);
+				throw new TimeoutError(this.#sentRequest);
 			}
 
 			if (isRawNetworkError(error)) {
-				throw new NetworkError(request, {cause: error as Error});
+				throw new NetworkError(request, {cause: error});
 			}
 
 			throw error;
@@ -1301,30 +1289,25 @@ export class Ky {
 		validateTimeoutOption(updatedOptions.timeout, 'timeout');
 
 		Object.assign(this.#options, updatedOptions);
-		this.#cachedNormalizedOptions = undefined;
 	}
 
 	#getNormalizedOptions(): NormalizedOptions {
-		if (!this.#cachedNormalizedOptions) {
-			// Exclude Ky-specific options that are not part of `RequestInit`.
-			const {
-				hooks,
-				json,
-				parseJson,
-				stringifyJson,
-				searchParams,
-				timeout,
-				totalTimeout,
-				maxResponseSize,
-				throwHttpErrors,
-				fetch,
-				...normalizedOptions
-			} = this.#options;
+		// Exclude Ky-specific options that are not part of `RequestInit`.
+		const {
+			hooks,
+			json,
+			parseJson,
+			stringifyJson,
+			searchParams,
+			timeout,
+			totalTimeout,
+			maxResponseSize,
+			throwHttpErrors,
+			fetch,
+			...normalizedOptions
+		} = this.#options;
 
-			this.#cachedNormalizedOptions = Object.freeze(normalizedOptions) as NormalizedOptions;
-		}
-
-		return this.#cachedNormalizedOptions;
+		return Object.freeze(normalizedOptions) as NormalizedOptions;
 	}
 
 	#assignRequest(request: Request, requestBodyCanBeCancelled = false): void {
@@ -1333,7 +1316,6 @@ export class Ky {
 			cancelBody(this.request, request);
 		}
 
-		this.#cachedNormalizedOptions = undefined;
 		this.request = request;
 		this.#requestBodyCanBeCancelled = requestBodyCanBeCancelled;
 	}

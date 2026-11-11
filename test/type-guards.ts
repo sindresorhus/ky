@@ -3,12 +3,14 @@ import test from 'ava';
 import ky, {
 	HTTPError,
 	NetworkError,
+	ResponseSizeError,
 	ForceRetryError,
 	SchemaValidationError,
 	TimeoutError,
 	isKyError,
 	isHTTPError,
 	isNetworkError,
+	isResponseSizeError,
 	isTimeoutError,
 	isForceRetryError,
 } from '../source/index.js';
@@ -23,6 +25,7 @@ test('error names can be customized without changing instance type guards', asyn
 	for (const [error, guard] of [
 		[httpError, isHTTPError],
 		[new NetworkError(request), isNetworkError],
+		[new ResponseSizeError(request, 1), isResponseSizeError],
 		[new TimeoutError(request), isTimeoutError],
 		[new ForceRetryError(), isForceRetryError],
 	] as const) {
@@ -62,6 +65,7 @@ test('Ky timeout errors are recognized', t => {
 for (const [name, guard] of [
 	['HTTPError', isHTTPError],
 	['NetworkError', isNetworkError],
+	['ResponseSizeError', isResponseSizeError],
 	['TimeoutError', isTimeoutError],
 	['ForceRetryError', isForceRetryError],
 ] as const) {

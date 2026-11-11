@@ -13,12 +13,12 @@ const errorMessages = new Set([
 ]);
 
 export default function isRawNetworkError(error: unknown): error is TypeError {
-	const isValid = error
-		&& isError(error)
-		&& error.name === 'TypeError'
-		&& typeof error.message === 'string';
-
-	if (!isValid) {
+	if (
+		!error
+		|| !isError(error)
+		|| error.name !== 'TypeError'
+		|| typeof error.message !== 'string'
+	) {
 		return false;
 	}
 

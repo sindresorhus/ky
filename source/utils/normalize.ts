@@ -1,6 +1,6 @@
 import {requestMethods} from '../core/constants.js';
 import type {RetryOptions} from '../types/retry.js';
-import type {HttpMethod, InternalOptions, RequestHttpMethod} from '../types/options.js';
+import type {InternalOptions, RequestHttpMethod} from '../types/options.js';
 import {isNonArrayObject, isNonNegativeNumber} from './is.js';
 
 export const normalizeRequestMethod = (input: string): string =>
@@ -14,19 +14,13 @@ Normalizes common methods for retry matching while preserving case-sensitive cus
 export const normalizeRetryMethod = (method: string): string =>
 	caseInsensitiveMethods.has(method.toLowerCase()) ? method.toLowerCase() : method;
 
-const retryMethods: HttpMethod[] = ['get', 'put', 'head', 'delete', 'options', 'trace', 'query'];
-
-const retryStatusCodes = [408, 413, 429, 500, 502, 503, 504];
-
-const retryAfterStatusCodes = [413, 429, 503];
-
 type InternalRetryOptions = InternalOptions['retry'];
 
 const defaultRetryOptions: InternalRetryOptions = {
 	limit: 2,
-	methods: retryMethods,
-	statusCodes: retryStatusCodes,
-	afterStatusCodes: retryAfterStatusCodes,
+	methods: ['get', 'put', 'head', 'delete', 'options', 'trace', 'query'],
+	statusCodes: [408, 413, 429, 500, 502, 503, 504],
+	afterStatusCodes: [413, 429, 503],
 	maxRetryAfter: Number.POSITIVE_INFINITY,
 	backoffLimit: Number.POSITIVE_INFINITY,
 	delay: attemptCount => 0.3 * (2 ** (attemptCount - 1)) * 1000,
@@ -62,8 +56,8 @@ export const normalizeRetryOptions = (retry: number | RetryOptions = {}): Intern
 	// A mistyped entry only ever fails to match, so `statusCodes: ['429']` quietly disabled retrying instead of reporting the typo.
 	for (const [key, isValid] of [
 		['methods', (value: unknown) => typeof value === 'string'],
-		['statusCodes', (value: unknown) => Number.isInteger(value)],
-		['afterStatusCodes', (value: unknown) => Number.isInteger(value)],
+		['statusCodes', Number.isInteger],
+		['afterStatusCodes', Number.isInteger],
 	] as const) {
 		if (normalizedRetry[key].some(value => !isValid(value))) {
 			throw new TypeError(`\`retry.${key}\` must only contain ${key === 'methods' ? 'strings' : 'numbers'}`);

@@ -5265,22 +5265,37 @@ test('a TimeoutError names the request that was actually sent', async t => {
 	t.is((error as {request: Request}).request, sentRequest);
 });
 
-test('a TimeoutError raised while retrying names the request that was actually sent', async t => {
+test.serial('a TimeoutError raised while retrying names the request that was actually sent', async t => {
+	const originalPerformanceNow = globalThis.performance.now;
+	let currentTime = 0;
+	globalThis.performance.now = () => currentTime;
+	t.teardown(() => {
+		globalThis.performance.now = originalPerformanceNow;
+	});
+
 	const sentRequests: Request[] = [];
-	let attempts = 0;
 
 	const error = await t.throwsAsync(ky.get('https://example.com', {
-		// A budget that comfortably fits several attempts, so the check is about which request is named rather than about how many retries fit in the window.
-		retry: {limit: 100, delay: () => 20},
-		totalTimeout: 800,
+		// Expire the budget while preparing a retry, after the previous request was sent but before the next one can be dispatched.
+		retry: {limit: 1, delay: () => 0},
+		totalTimeout: 60_000,
 		async fetch(request) {
-			attempts++;
 			sentRequests.push(request);
 			return new Response('server error', {status: 500});
 		},
+		hooks: {
+			beforeRetry: [({request}) => {
+				const clone = request.clone.bind(request);
+				request.clone = () => {
+					const clonedRequest = clone();
+					currentTime = 60_001;
+					return clonedRequest;
+				};
+			}],
+		},
 	}).text(), {name: 'TimeoutError'});
 
-	t.true(attempts > 1, `the request should have been retried before the budget ran out, got ${attempts}`);
+	t.is(sentRequests.length, 1, 'the expired retry must not be sent');
 	t.is((error as {request: Request}).request, sentRequests.at(-1));
 });
 

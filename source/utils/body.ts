@@ -21,6 +21,8 @@ export const cancelBody = (value: Request | Response | undefined, keep?: Request
 
 const getContentLength = (headers: Headers): number => Math.max(0, Number(headers.get('content-length')) || 0);
 
+const getStringByteLength = (value: string): number => encoder.encode(value).byteLength;
+
 // A multipart body sends every line break in a field name or string value as CRLF, and escapes line breaks and quotes in a field name or filename.
 const normalizeLineBreaks = (value: string): string => value.replaceAll(/\r\n|\r|\n/g, '\r\n');
 const escapeFormDataName = (name: string): string => name.replaceAll('\n', '%0A').replaceAll('\r', '%0D').replaceAll('"', '%22');
@@ -37,17 +39,17 @@ export const getBodySize = (body?: BodyInit | null): number => {
 
 		for (const [key, value] of body) {
 			size += usualFormBoundarySize + 4; // `--<boundary>\r\n`
-			size += encoder.encode(`Content-Disposition: form-data; name="${escapeFormDataName(normalizeLineBreaks(key))}"`).byteLength;
+			size += getStringByteLength(`Content-Disposition: form-data; name="${escapeFormDataName(normalizeLineBreaks(key))}"`);
 
 			if (value instanceof Blob) {
 				// Most runtimes turn an appended `Blob` into a `File` named `blob`, but Bun keeps a `Blob` with an `undefined` name and sends an empty filename.
-				size += encoder.encode(`; filename="${escapeFormDataName((value as Partial<File>).name ?? '')}"`).byteLength;
-				size += encoder.encode(`\r\nContent-Type: ${value.type || 'application/octet-stream'}`).byteLength;
+				size += getStringByteLength(`; filename="${escapeFormDataName((value as Partial<File>).name ?? '')}"`);
+				size += getStringByteLength(`\r\nContent-Type: ${value.type || 'application/octet-stream'}`);
 			}
 
 			size += 4; // The CRLF that ends the headers, plus the blank line.
 			size += typeof value === 'string'
-				? encoder.encode(normalizeLineBreaks(value)).byteLength
+				? getStringByteLength(normalizeLineBreaks(value))
 				: value.size;
 			size += 2; // The CRLF that ends the part.
 		}
@@ -65,11 +67,11 @@ export const getBodySize = (body?: BodyInit | null): number => {
 	}
 
 	if (typeof body === 'string') {
-		return encoder.encode(body).byteLength;
+		return getStringByteLength(body);
 	}
 
 	if (body instanceof URLSearchParams) {
-		return encoder.encode(body.toString()).byteLength;
+		return getStringByteLength(body.toString());
 	}
 
 	return 0;

@@ -759,6 +759,69 @@ test('TimeoutError from the error data path reports the request that was sent', 
 	t.is(error.request, sentRequest);
 });
 
+test.serial('totalTimeout applies to a non-throwing throwHttpErrors predicate', async t => {
+	const originalPerformanceNow = globalThis.performance.now;
+	let currentTime = 0;
+	globalThis.performance.now = () => currentTime;
+	t.teardown(() => {
+		globalThis.performance.now = originalPerformanceNow;
+	});
+
+	let cancelled = false;
+	let beforeErrorCalls = 0;
+	await t.throwsAsync(ky('https://example.com', {
+		totalTimeout: 50,
+		retry: 0,
+		fetch: async () => new Response(new ReadableStream({
+			cancel() {
+				cancelled = true;
+			},
+		}), {status: 404}),
+		throwHttpErrors() {
+			currentTime = 51;
+			return false;
+		},
+		hooks: {
+			beforeError: [({error}) => {
+				beforeErrorCalls++;
+				return error;
+			}],
+		},
+	}), {instanceOf: TimeoutError});
+
+	t.true(cancelled);
+	t.is(beforeErrorCalls, 1);
+});
+
+test('an abort from a non-throwing throwHttpErrors predicate rejects with its reason', async t => {
+	const controller = new AbortController();
+	const reason = new Error('cancelled by predicate');
+	let cancelled = false;
+	let beforeErrorCalls = 0;
+	await t.throwsAsync(ky('https://example.com', {
+		signal: controller.signal,
+		retry: 0,
+		fetch: async () => new Response(new ReadableStream({
+			cancel() {
+				cancelled = true;
+			},
+		}), {status: 404}),
+		throwHttpErrors() {
+			controller.abort(reason);
+			return false;
+		},
+		hooks: {
+			beforeError: [({error}) => {
+				beforeErrorCalls++;
+				return error;
+			}],
+		},
+	}), {is: reason});
+
+	t.true(cancelled);
+	t.is(beforeErrorCalls, 1);
+});
+
 // A `throwHttpErrors` predicate ran inside the `if` condition, so a throw from it escaped before the body was read or released, leaving the caller with an error and no handle on the response to release it with.
 test('a `throwHttpErrors` predicate that throws releases the response body', async t => {
 	let release: () => void;

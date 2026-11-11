@@ -252,18 +252,27 @@ test('aborting during the default exponential backoff settles promptly', async t
 test('aborting during the second backoff stops after two attempts', async t => {
 	const transport = scriptedFetch([busy(), busy(), ready()]);
 	const controller = new AbortController();
-	const api = client(transport, {retry: {delay: attemptCount => attemptCount === 1 ? 10 : 1000}});
+	const backoffDuration = 3000;
+	const api = client(transport, {
+		retry: {
+			delay(attemptCount) {
+				if (attemptCount === 1) {
+					return 10;
+				}
 
-	const result = observe(api(url, {signal: controller.signal}));
-	await delay(100);
+				setTimeout(() => {
+					controller.abort();
+				}, 0);
+				return backoffDuration;
+			},
+		},
+	});
+
+	const error = await t.throwsAsync(withinTwoSeconds(api(url, {signal: controller.signal}), 'Cancellation must settle during the second backoff'));
+	t.is(error, controller.signal.reason);
 	t.is(transport.attempts, 2);
-	controller.abort();
-	await delay(50);
 
-	t.true(result.settled);
-	t.is(result.error, controller.signal.reason);
-
-	await delay(1000);
+	await delay(backoffDuration);
 	t.is(transport.attempts, 2);
 });
 
@@ -284,20 +293,25 @@ test('aborting during the backoff after a network error rejects with the abort r
 test('aborting during the backoff after a timed out attempt rejects with the abort reason', async t => {
 	const transport = scriptedFetch(['hang']);
 	const controller = new AbortController();
+	const backoffDuration = 3000;
 
-	const result = observe(client(transport, {
+	const api = client(transport, {
 		timeout: 30,
-		retry: {retryOnTimeout: true, delay: () => 1000},
-	})(url, {signal: controller.signal}));
-	await delay(100);
+		retry: {
+			retryOnTimeout: true,
+			delay() {
+				setTimeout(() => {
+					controller.abort();
+				}, 0);
+				return backoffDuration;
+			},
+		},
+	});
+	const error = await t.throwsAsync(withinTwoSeconds(api(url, {signal: controller.signal}), 'Cancellation must settle during the backoff after a timeout'));
+	t.is(error, controller.signal.reason);
 	t.is(transport.aborted, 1, 'The per-attempt timeout must abort the hung attempt');
-	controller.abort();
-	await delay(50);
 
-	t.true(result.settled);
-	t.is(result.error, controller.signal.reason);
-
-	await delay(1000);
+	await delay(backoffDuration);
 	t.is(transport.attempts, 1);
 	t.is(transport.active, 0);
 });
@@ -758,11 +772,7 @@ for (const {title, options} of hookCases) {
 			}
 		}));
 
-		const result = observe(api(url));
-		await delay(200);
-
-		t.true(result.settled, 'A throwing hook must settle the caller');
-		t.is(result.error, sentinel);
+		await t.throwsAsync(withinTwoSeconds(api(url), 'A throwing hook must settle the caller'), {is: sentinel});
 		t.is(transport.attempts, 1);
 
 		t.is(await api(url).text(), 'healthy');

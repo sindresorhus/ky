@@ -1,5 +1,5 @@
 import test, {type ExecutionContext} from 'ava';
-import ky, {HTTPError} from '../source/index.js';
+import ky, {HTTPError, type AfterResponseState} from '../source/index.js';
 import {NonError} from '../source/errors/NonError.js';
 
 // Ky bounds every HTTP error body read with this timer, even when `timeout` is `false`.
@@ -50,18 +50,10 @@ const status = (statusCode: number, headers?: HeadersInit) => () => new Response
 const success = () => new Response('ok');
 
 /*
-Creates an `afterResponse` hook that returns the given forced retry for the first response only.
+Creates an `afterResponse` hook that returns the given forced retry on the initial attempt.
 */
-const forceRetryOnce = (createForcedRetry: () => ReturnType<typeof ky.retry>) => {
-	let forcedRetry = false;
-
-	return () => {
-		if (!forcedRetry) {
-			forcedRetry = true;
-			return createForcedRetry();
-		}
-	};
-};
+const forceRetryOnce = (createForcedRetry: () => ReturnType<typeof ky.retry>) =>
+	({retryCount}: AfterResponseState) => retryCount === 0 ? createForcedRetry() : undefined;
 
 test.serial('a jitter function returning zero gives no delay', async t => {
 	const retryDelays = captureRetryDelays(t);
