@@ -17,6 +17,35 @@ export const isError = (value: unknown): value is Error =>
 export const isRequest = (value: unknown): value is Request =>
 	value instanceof globalThis.Request || objectToString.call(value) === '[object Request]';
 
+// Checks for a `Request` instance that the global constructor can copy. When `@hono/node-server` subclasses the global `Request`, `clone()` still returns an instance of the base class.
+export const isRequestInstance = (value: unknown): value is Request => {
+	const globalRequest = globalThis.Request;
+	// Direct matches also cover polyfills that expose the tag through a getter.
+	if (value instanceof globalRequest) {
+		return true;
+	}
+
+	if (!isObject(value)) {
+		return false;
+	}
+
+	const requestPrototype = globalRequest.prototype;
+	let prototype = Reflect.getPrototypeOf(value);
+	while (prototype) {
+		// A shared ancestor needs its own `Request` data tag. This skips instance-only getters and a polyfill's untagged `Body` superclass.
+		if (
+			Object.prototype.isPrototypeOf.call(prototype, requestPrototype)
+			&& Object.getOwnPropertyDescriptor(prototype, Symbol.toStringTag)?.value === 'Request'
+		) {
+			return true;
+		}
+
+		prototype = Reflect.getPrototypeOf(prototype);
+	}
+
+	return false;
+};
+
 // Accepted custom responses are treated as full Responses throughout Ky.
 // If a custom fetch returns one, it must behave like a Response for cloning,
 // body consumption, `json()` decoration, and any enabled stream features.
