@@ -3467,32 +3467,34 @@ test('totalTimeout expires mid-delay between retries', async t => {
 	t.is(requestCount, 1);
 });
 
-test('totalTimeout caps total time while timeout caps each attempt', async t => {
-	let requestCount = 0;
+test.serial('totalTimeout caps total time while timeout caps each attempt', async t => {
+	const originalPerformanceNow = globalThis.performance.now;
+	let currentTime = 0;
+	globalThis.performance.now = () => currentTime;
+	t.teardown(() => {
+		globalThis.performance.now = originalPerformanceNow;
+	});
 
-	const customFetch: typeof fetch = async () => {
-		requestCount++;
-		// Each attempt takes 200ms (within 300ms per-attempt timeout)
-		await delay(200);
-		return new Response('', {status: 500});
-	};
+	await withCapturedTimeouts(async scheduledDelays => {
+		const fetchTimeouts: Array<number | undefined> = [];
 
-	await t.throwsAsync(
-		ky('https://example.com', {
-			fetch: customFetch,
+		await t.throwsAsync(ky('https://example.com', {
 			timeout: 300,
 			totalTimeout: 800,
 			retry: {
 				limit: 10,
 				delay: () => 0,
 			},
-		}).text(),
-		{
-			name: 'TimeoutError',
-		},
-	);
+			async fetch() {
+				fetchTimeouts.push(scheduledDelays.at(-1));
+				// Simulate an attempt taking 200ms, within the 300ms per-attempt timeout.
+				currentTime += 200;
+				return new Response('', {status: 500});
+			},
+		}).text(), {instanceOf: TimeoutError});
 
-	t.true(requestCount >= 2 && requestCount < 10, `Expected totalTimeout to allow retries but cap below the retry limit, got ${requestCount}`);
+		t.deepEqual(fetchTimeouts, [300, 300, 300, 200]);
+	});
 });
 
 test('totalTimeout works with ky.create()', async t => {
@@ -3580,33 +3582,37 @@ test('totalTimeout can be disabled via extend()', async t => {
 	t.is(requestCount, 2);
 });
 
-test('totalTimeout with retryOnTimeout: true caps total time across retries', async t => {
+test.serial('totalTimeout with retryOnTimeout: true caps total time across retries', async t => {
+	const originalPerformanceNow = globalThis.performance.now;
+	let currentTime = 0;
+	globalThis.performance.now = () => currentTime;
+	t.teardown(() => {
+		globalThis.performance.now = originalPerformanceNow;
+	});
+
+	const timeout = 10;
 	let requestCount = 0;
 
-	const customFetch: typeof fetch = async () => {
-		requestCount++;
-		// Each attempt takes longer than the per-attempt timeout, so every attempt times out.
-		await delay(300);
-		return new Response('ok');
-	};
-
-	await t.throwsAsync(
-		ky('https://example.com', {
-			fetch: customFetch,
-			timeout: 100,
-			totalTimeout: 2000,
-			retry: {
-				limit: 30,
-				retryOnTimeout: true,
-				delay: () => 0,
-			},
-		}).text(),
-		{
-			name: 'TimeoutError',
+	await t.throwsAsync(ky('https://example.com', {
+		timeout,
+		totalTimeout: 25,
+		retry: {
+			limit: 10,
+			retryOnTimeout: true,
+			delay: () => 0,
 		},
-	);
+		async fetch(request) {
+			requestCount++;
+			// Each attempt hangs until its timeout, which advances the test clock.
+			return new Promise<Response>(() => {
+				request.signal.addEventListener('abort', () => {
+					currentTime += timeout;
+				}, {once: true});
+			});
+		},
+	}).text(), {instanceOf: TimeoutError});
 
-	t.true(requestCount >= 2 && requestCount < 30, `Expected retryOnTimeout to retry but totalTimeout to cap below the retry limit, got ${requestCount}`);
+	t.is(requestCount, 3);
 });
 
 test('NetworkError wraps fetch network errors', async t => {
